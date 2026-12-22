@@ -14,10 +14,10 @@ your computer:
 - your settings: provider, base URL, API key, model, system prompt,
   temperature, max tokens and open mode;
 - your conversations, including any page text, selections and screenshots you
-  attached to them.
+  attached to them. Each conversation is stored under its own storage key.
 
 Removing the extension deletes this data. Deleting a conversation in the
-sidebar deletes it from storage.
+sidebar deletes its stored conversation from storage.
 
 ## What is sent, and to whom
 

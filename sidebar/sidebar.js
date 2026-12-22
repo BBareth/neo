@@ -8,6 +8,9 @@
 
 const store = browser.storage.local;
 
+const CONV_PREFIX = "conv:";
+const LEGACY_CONVERSATIONS_KEY = "conversations";
+
 const DEFAULT_SETTINGS = {
   provider: "openai",
   openMode: "sidebar",
@@ -30,6 +33,8 @@ let pendingAttachments = []; // queued for the next message: {type, page/image/t
 let streaming = false;
 let currentAbort = null;
 let streamContentEl = null;
+let streamingConversationId = null;
+const removedConversationIds = new Set();
 
 const els = {};
 function $(id) { return document.getElementById(id); }
@@ -91,24 +96,93 @@ function bindEvents() {
     }
   });
 
-  // Live updates from the options page / background script.
-  browser.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local") return;
-    if (changes.settings) {
-      state.settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
-    }
-    if (changes.pendingContext && changes.pendingContext.newValue) {
-      handlePendingContext(changes.pendingContext.newValue);
-    }
-  });
+  // Live updates from the options page / background script / other windows.
+  browser.storage.onChanged.addListener(handleStorageChange);
 }
 
 /* ============================== state =================================== */
 
+function conversationKey(id) {
+  return CONV_PREFIX + id;
+}
+
+function isConversationKey(key) {
+  return typeof key === "string" && key.startsWith(CONV_PREFIX);
+}
+
+function conversationIdFromKey(key) {
+  return key.slice(CONV_PREFIX.length);
+}
+
+function reportStorageError(err) {
+  console.error("Neo storage error:", err);
+  if (els.toast) showToast("Couldn't save changes");
+}
+
 async function loadState() {
-  const data = await store.get(["settings", "conversations", "activeId", "pendingContext"]);
+  const data = await store.get(null);
   state.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
-  state.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+
+  const conversationsById = new Map();
+  for (const [key, value] of Object.entries(data)) {
+    if (!isConversationKey(key)) continue;
+    if (!value || typeof value !== "object") continue;
+    const id = value.id || conversationIdFromKey(key);
+    if (id) conversationsById.set(id, value);
+  }
+
+  const legacy = Array.isArray(data[LEGACY_CONVERSATIONS_KEY])
+    ? data[LEGACY_CONVERSATIONS_KEY]
+    : null;
+  if (legacy) {
+    const pending = {};
+    for (const c of legacy) {
+      if (!c || typeof c !== "object" || !c.id) continue;
+      if (!conversationsById.has(c.id)) pending[conversationKey(c.id)] = c;
+    }
+    // Re-check right before writing so two pages migrating at the same time
+    // don't overwrite conversations that are already stored under new keys.
+    let toWrite = pending;
+    if (Object.keys(pending).length) {
+      let existing = {};
+      try {
+        existing = await store.get(Object.keys(pending));
+      } catch (err) {
+        existing = {};
+      }
+      toWrite = {};
+      for (const [key, value] of Object.entries(pending)) {
+        if (existing[key] === undefined) toWrite[key] = value;
+      }
+    }
+    let migrated = true;
+    if (Object.keys(toWrite).length) {
+      try {
+        await store.set(toWrite);
+      } catch (err) {
+        migrated = false;
+        reportStorageError(err);
+      }
+    }
+    // Remove the old key only after all new keys are written.
+    if (migrated) {
+      try {
+        await store.remove(LEGACY_CONVERSATIONS_KEY);
+      } catch (err) {
+        reportStorageError(err);
+      }
+    }
+    // Keep legacy conversations visible even if persisting them failed; the
+    // old key stays for a retry on the next load.
+    for (const c of legacy) {
+      if (!c || typeof c !== "object" || !c.id) continue;
+      if (!conversationsById.has(c.id)) conversationsById.set(c.id, c);
+    }
+  }
+
+  state.conversations = [...conversationsById.values()].sort(
+    (a, b) => (a.updatedAt || 0) - (b.updatedAt || 0),
+  );
   state.activeId = data.activeId || null;
   if (state.conversations.length && !state.conversations.some((c) => c.id === state.activeId)) {
     state.activeId = state.conversations[state.conversations.length - 1].id;
@@ -117,33 +191,42 @@ async function loadState() {
   // left with no content (and no error/stop flag) was interrupted when the
   // sidebar was closed. Mark it so it renders as "interrupted" rather than a
   // stuck typing indicator, and persist that so it never re-fires on reopen.
-  let dirty = false;
+  const dirty = new Set();
   for (const c of state.conversations) {
     for (const m of c.messages || []) {
       if (m.role === "assistant" && !m.content && !m.error && !m.stopped) {
         m.stopped = true;
-        dirty = true;
+        dirty.add(c);
       }
     }
   }
-  if (dirty) await saveState();
+  for (const c of dirty) {
+    try {
+      await persistConversation(c);
+    } catch (err) {
+      reportStorageError(err);
+    }
+  }
 }
 
-async function saveState() {
-  await store.set({
-    settings: state.settings,
-    conversations: state.conversations,
-    activeId: state.activeId,
-  });
+async function persistConversation(convo) {
+  if (!convo || !convo.id) return;
+  if (removedConversationIds.has(convo.id)) return;
+  if (!state.conversations.includes(convo)) return;
+  await store.set({ [conversationKey(convo.id)]: convo });
+}
+
+async function persistActiveId() {
+  await store.set({ activeId: state.activeId });
 }
 
 let saveTimer = null;
 // Debounced save used during streaming so partial output survives a close.
-function scheduleSave() {
+function scheduleSave(convo) {
   if (saveTimer) return;
-  saveTimer = setTimeout(async () => {
+  saveTimer = setTimeout(() => {
     saveTimer = null;
-    await saveState();
+    persistConversation(convo).catch(reportStorageError);
   }, 400);
 }
 
@@ -155,7 +238,7 @@ function activeConversation() {
   return state.conversations.find((c) => c.id === state.activeId) || null;
 }
 
-function newConversation() {
+function createConversation() {
   const c = {
     id: uid(),
     title: "",
@@ -166,7 +249,13 @@ function newConversation() {
   };
   state.conversations.push(c);
   state.activeId = c.id;
-  saveState();
+  return c;
+}
+
+function newConversation() {
+  const c = createConversation();
+  persistConversation(c).catch(reportStorageError);
+  persistActiveId().catch(reportStorageError);
   render();
   els.input.focus();
   return c;
@@ -175,17 +264,74 @@ function newConversation() {
 function selectConversation(id) {
   state.activeId = id;
   els.convDrawer.classList.remove("open");
-  saveState();
+  persistActiveId().catch(reportStorageError);
   render();
 }
 
 function deleteConversation(id) {
+  removedConversationIds.add(id);
+  const wasActive = state.activeId === id;
   state.conversations = state.conversations.filter((c) => c.id !== id);
-  if (state.activeId === id) {
+  if (wasActive) {
     state.activeId = state.conversations.length ? state.conversations[state.conversations.length - 1].id : null;
   }
-  saveState();
+  if (streamingConversationId === id) stopStreaming();
+  store.remove(conversationKey(id)).catch(reportStorageError);
+  if (wasActive) persistActiveId().catch(reportStorageError);
   render();
+}
+
+function handleStorageChange(changes, area) {
+  if (area !== "local") return;
+  let conversationsChanged = false;
+  let activeConversationChanged = false;
+  let activeConversationRemoved = false;
+
+  for (const [key, change] of Object.entries(changes)) {
+    if (key === "settings") {
+      state.settings = { ...DEFAULT_SETTINGS, ...(change.newValue || {}) };
+    } else if (key === "pendingContext") {
+      if (change.newValue) handlePendingContext(change.newValue);
+    } else if (isConversationKey(key)) {
+      const id = conversationIdFromKey(key);
+      if (change.newValue === undefined) {
+        removedConversationIds.add(id);
+        const had = state.conversations.some((c) => c.id === id);
+        if (had) state.conversations = state.conversations.filter((c) => c.id !== id);
+        if (state.activeId === id) {
+          state.activeId = state.conversations.length
+            ? state.conversations[state.conversations.length - 1].id
+            : null;
+          activeConversationRemoved = true;
+        }
+        if (had || activeConversationRemoved) conversationsChanged = true;
+        if (streamingConversationId === id) stopStreaming();
+      } else {
+        if (!change.newValue || typeof change.newValue !== "object") continue;
+        const convo = change.newValue;
+        if (!convo.id) continue;
+        if (removedConversationIds.has(id)) {
+          // A stale window tried to write back a deleted conversation.
+          store.remove(conversationKey(id)).catch(() => {});
+          continue;
+        }
+        // Don't overwrite the live object while this window is streaming it.
+        if (streamingConversationId === id) continue;
+        const idx = state.conversations.findIndex((c) => c.id === id);
+        if (idx >= 0) state.conversations[idx] = convo;
+        else state.conversations.push(convo);
+        conversationsChanged = true;
+        if (state.activeId === id) activeConversationChanged = true;
+      }
+    }
+  }
+
+  if (conversationsChanged) {
+    renderConversations();
+    if (activeConversationChanged || activeConversationRemoved) {
+      if (!streaming || state.activeId !== streamingConversationId) renderMessages();
+    }
+  }
 }
 
 function toggleDrawer() {
@@ -611,7 +757,7 @@ async function onSend() {
   streaming = true;
 
   let convo = activeConversation();
-  if (!convo) convo = newConversation();
+  if (!convo) convo = createConversation();
 
   els.input.value = "";
   autoResizeInput();
@@ -629,29 +775,32 @@ async function onSend() {
       ((attachments[0] && attachments[0].page && attachments[0].page.title) || "New chat");
     convo.titleSet = true;
   }
-  await saveState();
 
-  // Assistant placeholder bubble.
-  const asstMsg = { id: uid(), role: "assistant", content: "", ts: Date.now() };
-  convo.messages.push(asstMsg);
-  convo.updatedAt = Date.now();
-  // Persist the placeholder right away so a close/reopen keeps the full
-  // history (prompt + reply slot) even if the stream never finishes.
-  await saveState();
-  renderConversations();
-  renderMessages();
-  streamContentEl = els.messages.querySelector(".msg.assistant:last-child .content");
-
+  let asstMsg = null;
+  streamingConversationId = convo.id;
   setStreamingUI(true);
   currentAbort = new AbortController();
 
   try {
+    await persistConversation(convo);
+
+    // Assistant placeholder bubble.
+    asstMsg = { id: uid(), role: "assistant", content: "", ts: Date.now() };
+    convo.messages.push(asstMsg);
+    convo.updatedAt = Date.now();
+    // Persist the placeholder right away so a close/reopen keeps the full
+    // history (prompt + reply slot) even if the stream never finishes.
+    await persistConversation(convo);
+    renderConversations();
+    renderMessages();
+    streamContentEl = els.messages.querySelector(".msg.assistant:last-child .content");
+
     const { url, headers, body } = NeoProviders.buildRequest(state.settings, convo, { stream: true });
     const result = await doStreamRequest(url, headers, body, state.settings.provider, (delta) => {
       asstMsg.content += delta;
       if (streamContentEl) setMarkdown(streamContentEl, asstMsg.content);
       scrollToBottom();
-      scheduleSave();
+      scheduleSave(convo);
     }, currentAbort.signal);
     asstMsg.content = result.text;
     if (!asstMsg.content) {
@@ -663,21 +812,30 @@ async function onSend() {
     }
   } catch (err) {
     if (err && err.name === "AbortError") {
-      asstMsg.stopped = true;
+      if (asstMsg) asstMsg.stopped = true;
     } else {
-      asstMsg.error = err.message || "Request failed";
+      if (asstMsg) asstMsg.error = err.message || "Request failed";
+      else reportStorageError(err);
     }
-    renderMessages();
+    if (asstMsg) renderMessages();
   } finally {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
     currentAbort = null;
+    streamingConversationId = null;
     streamContentEl = null;
     setStreamingUI(false);
-    asstMsg.updatedAt = Date.now();
-    await saveState();
+    if (asstMsg) {
+      asstMsg.updatedAt = Date.now();
+      try {
+        await persistConversation(convo);
+      } catch (err) {
+        reportStorageError(err);
+      }
+    }
+    renderMessages();
   }
 }
 

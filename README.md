@@ -162,8 +162,10 @@ The sidebar and the popup are the same page (`sidebar.js`) with different
 styles. The background script only switches the toolbar button between
 "toggle sidebar" and "open popup", and passes right-click context to the UI
 through `browser.storage.local`, so nothing is lost if the sidebar is still
-loading. Settings, conversations and attachments all live in
-`browser.storage.local`.
+loading. Settings and conversations (with their attachments) live in
+`browser.storage.local`. Each conversation is stored under its own key and
+written separately, so open sidebars and popups don't overwrite each other's
+chats; older data stored as one `conversations` array is migrated once on load.
 
 ```
 manifest.json          extension manifest (MV3)
