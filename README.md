@@ -44,7 +44,7 @@ paste in, and keeps everything else on your machine.
   stored locally in Firefox and survive restarts.
 - **Readable answers.** Streaming responses rendered as sanitized Markdown:
   code blocks, headings, lists, links.
-- **Small and dependency-free.** Plain HTML, CSS and JavaScript — about 1,600
+- **Small and dependency-free.** Plain HTML, CSS and JavaScript — about 2,300
   lines, no framework, no bundler, nothing minified. What's in the repo is
   exactly what ships.
 

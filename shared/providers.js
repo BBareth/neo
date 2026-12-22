@@ -3,32 +3,24 @@
 // Shared between the sidebar/popup and the options page so the request sent
 // by "Test connection" and the request sent by a chat cannot drift apart.
 (function (root) {
-  const CLAUDE_FAMILY = {
-    sonnet: "claude-sonnet-5-5",
-    opus: "claude-opus-5-5",
-    haiku: "claude-haiku-5-5",
+  // Claude models earlier versions of Neo offered that Anthropic has retired.
+  // Listed one by one, so a model someone typed in themselves is never swapped.
+  const RETIRED_CLAUDE_MODELS = {
+    "claude-sonnet-4-20250514": "claude-sonnet-5-5",
+    "claude-opus-4-20250514": "claude-opus-5-5",
+    "claude-3-7-sonnet-latest": "claude-sonnet-5-5",
+    "claude-3-5-sonnet-latest": "claude-sonnet-5-5",
+    "claude-3-5-haiku-latest": "claude-haiku-5-5",
+    "claude-3-haiku-20240307": "claude-haiku-5-5",
   };
 
-  function normalizeClaudeModel(model) {
-    const id = String(model || "").trim();
-    if (!/^claude-/i.test(id)) return id;
-    const lower = id.toLowerCase();
-    for (const family of Object.keys(CLAUDE_FAMILY)) {
-      if (new RegExp("(^|[-.])" + family + "($|[-.])").test(lower)) {
-        return CLAUDE_FAMILY[family];
-      }
-    }
-    return id;
-  }
-
   function normalizeModel(provider, model) {
-    if (provider === "anthropic") return normalizeClaudeModel(model);
-    return model;
+    return (provider === "anthropic" && RETIRED_CLAUDE_MODELS[model]) || model;
   }
 
+  // These reject `max_tokens` and any temperature other than the default.
   function isOpenAiReasoningModel(model) {
-    const id = String(model || "").trim().toLowerCase();
-    return /^(o1|o3|o4)(?:$|[-.])/.test(id) || /^gpt-5(?:$|[-.])/.test(id);
+    return /^(o\d|gpt-[5-9])(?:$|[-.])/i.test(String(model || "").trim());
   }
 
   function resolveTemperature(value, fallback) {
@@ -162,7 +154,6 @@
   }
 
   const api = {
-    normalizeClaudeModel,
     normalizeModel,
     isOpenAiReasoningModel,
     resolveTemperature,

@@ -819,10 +819,7 @@ async function onSend() {
     asstMsg.content = result.text;
     if (!asstMsg.content) {
       const failure = emptyReplyError(result.stopReason);
-      if (failure) {
-        asstMsg.error = failure;
-        renderMessages();
-      }
+      if (failure) asstMsg.error = failure;
     }
   } catch (err) {
     if (err && err.name === "AbortError") {
@@ -831,7 +828,6 @@ async function onSend() {
       if (asstMsg) asstMsg.error = err.message || "Request failed";
       else reportStorageError(err);
     }
-    if (asstMsg) renderMessages();
   } finally {
     if (saveTimer) {
       clearTimeout(saveTimer);
@@ -842,6 +838,12 @@ async function onSend() {
     streamingMessageId = null;
     streamContentEl = null;
     setStreamingUI(false);
+    if (pendingSettingsRender) {
+      pendingSettingsRender = false;
+      render();
+    } else {
+      renderMessages();
+    }
     if (asstMsg) {
       asstMsg.updatedAt = Date.now();
       try {
@@ -849,12 +851,6 @@ async function onSend() {
       } catch (err) {
         reportStorageError(err);
       }
-    }
-    if (pendingSettingsRender) {
-      pendingSettingsRender = false;
-      render();
-    } else {
-      renderMessages();
     }
   }
 }

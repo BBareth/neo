@@ -174,7 +174,8 @@ async function test() {
     const { url, headers, body } = NeoProviders.buildRequest(
       s,
       { messages: [{ role: "user", content: "ping" }] },
-      { stream: false, maxTokens: 16, systemPrompt: "" },
+      // Room to think: reasoning models can fail outright on a tiny limit.
+      { stream: false, maxTokens: 1024, systemPrompt: "" },
     );
     const resp = await fetch(url, { method: "POST", headers, body });
     if (!resp.ok) {

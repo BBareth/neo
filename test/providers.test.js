@@ -34,12 +34,12 @@ test("options lists the current Claude models in order", () => {
 });
 
 test("saved retired Claude models map to their current family member", () => {
-  assert.equal(providers.normalizeClaudeModel("claude-sonnet-4-20250514"), "claude-sonnet-5-5");
-  assert.equal(providers.normalizeClaudeModel("claude-opus-4-20250514"), "claude-opus-5-5");
-  assert.equal(providers.normalizeClaudeModel("claude-3-7-sonnet-latest"), "claude-sonnet-5-5");
-  assert.equal(providers.normalizeClaudeModel("claude-3-5-sonnet-latest"), "claude-sonnet-5-5");
-  assert.equal(providers.normalizeClaudeModel("claude-3-5-haiku-latest"), "claude-haiku-5-5");
-  assert.equal(providers.normalizeClaudeModel("claude-3-haiku-20240307"), "claude-haiku-5-5");
+  assert.equal(providers.normalizeModel("anthropic", "claude-sonnet-4-20250514"), "claude-sonnet-5-5");
+  assert.equal(providers.normalizeModel("anthropic", "claude-opus-4-20250514"), "claude-opus-5-5");
+  assert.equal(providers.normalizeModel("anthropic", "claude-3-7-sonnet-latest"), "claude-sonnet-5-5");
+  assert.equal(providers.normalizeModel("anthropic", "claude-3-5-sonnet-latest"), "claude-sonnet-5-5");
+  assert.equal(providers.normalizeModel("anthropic", "claude-3-5-haiku-latest"), "claude-haiku-5-5");
+  assert.equal(providers.normalizeModel("anthropic", "claude-3-haiku-20240307"), "claude-haiku-5-5");
 });
 
 test("custom and current model names are left alone", () => {
@@ -48,6 +48,8 @@ test("custom and current model names are left alone", () => {
   assert.equal(providers.normalizeModel("anthropic", "claude-haiku-5-5"), "claude-haiku-5-5");
   assert.equal(providers.normalizeModel("anthropic", "claude-fable-5-2"), "claude-fable-5-2");
   assert.equal(providers.normalizeModel("anthropic", "claude-custom"), "claude-custom");
+  assert.equal(providers.normalizeModel("anthropic", "claude-opus-4-8"), "claude-opus-4-8");
+  assert.equal(providers.normalizeModel("anthropic", "claude-opus-6"), "claude-opus-6");
   assert.equal(providers.normalizeModel("openai", "my-sonnet-model"), "my-sonnet-model");
   assert.equal(providers.normalizeModel("deepseek", "deepseek-v4-pro"), "deepseek-v4-pro");
 });
