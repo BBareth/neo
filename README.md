@@ -44,7 +44,7 @@ paste in, and keeps everything else on your machine.
   stored locally in Firefox and survive restarts.
 - **Readable answers.** Streaming responses rendered as sanitized Markdown:
   code blocks, headings, lists, links.
-- **Small and dependency-free.** Plain HTML, CSS and JavaScript — about 1,300
+- **Small and dependency-free.** Plain HTML, CSS and JavaScript — about 2,300
   lines, no framework, no bundler, nothing minified. What's in the repo is
   exactly what ships.
 
@@ -105,6 +105,10 @@ Temporary add-ons are removed when Firefox restarts.
 5. Choose an **Open mode**: **Sidebar** (stays docked on the right) or
    **Popup** (closes when you click away).
 
+Anthropic rejects `temperature`, so Neo doesn't send one and hides the field
+for it. OpenAI's reasoning models (`o1`/`o3`/`o4` and `gpt-5` families) use
+`max_completion_tokens` and also ignore temperature.
+
 Screenshots need a vision-capable model, such as `gpt-4o` or any current
 Claude model.
 
@@ -158,17 +162,21 @@ The sidebar and the popup are the same page (`sidebar.js`) with different
 styles. The background script only switches the toolbar button between
 "toggle sidebar" and "open popup", and passes right-click context to the UI
 through `browser.storage.local`, so nothing is lost if the sidebar is still
-loading. Settings, conversations and attachments all live in
-`browser.storage.local`.
+loading. Settings and conversations (with their attachments) live in
+`browser.storage.local`. Each conversation is stored under its own key and
+written separately, so open sidebars and popups don't overwrite each other's
+chats; older data stored as one `conversations` array is migrated once on load.
 
 ```
 manifest.json          extension manifest (MV3)
 background.js          toolbar / shortcut handling, open mode, context menus
+shared/providers.js    request builder shared by the chat and Test connection
 sidebar/               chat UI: conversations, attachments, streaming, Markdown
 popup/                 the same UI sized as a popup
 options/               provider, model and API key settings
 icons/                 extension icons
 tools/make_icons.py    icon generator (Pillow)
+test/                  regression tests (node --test)
 ```
 
 ## Development
@@ -187,7 +195,13 @@ npx web-ext build --overwrite-dest    # package to web-ext-artifacts/*.zip for A
 ```
 
 `web-ext` reads [`web-ext-config.mjs`](./web-ext-config.mjs), which keeps the
-repo's docs and tooling out of the package.
+repo's docs, tests and tooling out of the package.
+
+Run the tests with Node's built-in runner (no dependencies):
+
+```bash
+node --test
+```
 
 Regenerate the icons (needs Pillow):
 

@@ -82,6 +82,7 @@ browser.menus.onClicked.addListener(async (info, tab) => {
         page: {
           title: (tab && tab.title) || "",
           url: (tab && tab.url) || "",
+          favicon: safeFaviconUrl(tab && tab.favIconUrl),
         },
       });
     }
@@ -113,7 +114,13 @@ async function getPageInfo(tab) {
     url: tab.url || "",
     description,
     text,
+    favicon: safeFaviconUrl(tab.favIconUrl),
   };
+}
+
+function safeFaviconUrl(url) {
+  // Only keep data: URLs; http(s) ones would make Firefox fetch a remote icon.
+  return typeof url === "string" && /^data:/i.test(url) ? url : "";
 }
 
 // Must be a self-contained function for browser.scripting.executeScript.

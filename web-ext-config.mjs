@@ -4,6 +4,8 @@ export default {
   ignoreFiles: [
     "docs",
     "tools",
+    "test",
+    "test-support",
     "*.md",
     "LICENSE",
     "web-ext-config.mjs",

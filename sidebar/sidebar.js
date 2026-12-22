@@ -8,6 +8,9 @@
 
 const store = browser.storage.local;
 
+const CONV_PREFIX = "conv:";
+const LEGACY_CONVERSATIONS_KEY = "conversations";
+
 const DEFAULT_SETTINGS = {
   provider: "openai",
   openMode: "sidebar",
@@ -30,6 +33,10 @@ let pendingAttachments = []; // queued for the next message: {type, page/image/t
 let streaming = false;
 let currentAbort = null;
 let streamContentEl = null;
+let streamingConversationId = null;
+let streamingMessageId = null;
+let pendingSettingsRender = false;
+const removedConversationIds = new Set();
 
 const els = {};
 function $(id) { return document.getElementById(id); }
@@ -91,24 +98,93 @@ function bindEvents() {
     }
   });
 
-  // Live updates from the options page / background script.
-  browser.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local") return;
-    if (changes.settings) {
-      state.settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
-    }
-    if (changes.pendingContext && changes.pendingContext.newValue) {
-      handlePendingContext(changes.pendingContext.newValue);
-    }
-  });
+  // Live updates from the options page / background script / other windows.
+  browser.storage.onChanged.addListener(handleStorageChange);
 }
 
 /* ============================== state =================================== */
 
+function conversationKey(id) {
+  return CONV_PREFIX + id;
+}
+
+function isConversationKey(key) {
+  return typeof key === "string" && key.startsWith(CONV_PREFIX);
+}
+
+function conversationIdFromKey(key) {
+  return key.slice(CONV_PREFIX.length);
+}
+
+function reportStorageError(err) {
+  console.error("Neo storage error:", err);
+  if (els.toast) showToast("Couldn't save changes");
+}
+
 async function loadState() {
-  const data = await store.get(["settings", "conversations", "activeId", "pendingContext"]);
+  const data = await store.get(null);
   state.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
-  state.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+
+  const conversationsById = new Map();
+  for (const [key, value] of Object.entries(data)) {
+    if (!isConversationKey(key)) continue;
+    if (!value || typeof value !== "object") continue;
+    const id = value.id || conversationIdFromKey(key);
+    if (id) conversationsById.set(id, value);
+  }
+
+  const legacy = Array.isArray(data[LEGACY_CONVERSATIONS_KEY])
+    ? data[LEGACY_CONVERSATIONS_KEY]
+    : null;
+  if (legacy) {
+    const pending = {};
+    for (const c of legacy) {
+      if (!c || typeof c !== "object" || !c.id) continue;
+      if (!conversationsById.has(c.id)) pending[conversationKey(c.id)] = c;
+    }
+    // Re-check right before writing so two pages migrating at the same time
+    // don't overwrite conversations that are already stored under new keys.
+    let toWrite = pending;
+    if (Object.keys(pending).length) {
+      let existing = {};
+      try {
+        existing = await store.get(Object.keys(pending));
+      } catch (err) {
+        existing = {};
+      }
+      toWrite = {};
+      for (const [key, value] of Object.entries(pending)) {
+        if (existing[key] === undefined) toWrite[key] = value;
+      }
+    }
+    let migrated = true;
+    if (Object.keys(toWrite).length) {
+      try {
+        await store.set(toWrite);
+      } catch (err) {
+        migrated = false;
+        reportStorageError(err);
+      }
+    }
+    // Remove the old key only after all new keys are written.
+    if (migrated) {
+      try {
+        await store.remove(LEGACY_CONVERSATIONS_KEY);
+      } catch (err) {
+        reportStorageError(err);
+      }
+    }
+    // Keep legacy conversations visible even if persisting them failed; the
+    // old key stays for a retry on the next load.
+    for (const c of legacy) {
+      if (!c || typeof c !== "object" || !c.id) continue;
+      if (!conversationsById.has(c.id)) conversationsById.set(c.id, c);
+    }
+  }
+
+  state.conversations = [...conversationsById.values()].sort(
+    (a, b) => (a.updatedAt || 0) - (b.updatedAt || 0),
+  );
   state.activeId = data.activeId || null;
   if (state.conversations.length && !state.conversations.some((c) => c.id === state.activeId)) {
     state.activeId = state.conversations[state.conversations.length - 1].id;
@@ -117,33 +193,42 @@ async function loadState() {
   // left with no content (and no error/stop flag) was interrupted when the
   // sidebar was closed. Mark it so it renders as "interrupted" rather than a
   // stuck typing indicator, and persist that so it never re-fires on reopen.
-  let dirty = false;
+  const dirty = new Set();
   for (const c of state.conversations) {
     for (const m of c.messages || []) {
       if (m.role === "assistant" && !m.content && !m.error && !m.stopped) {
         m.stopped = true;
-        dirty = true;
+        dirty.add(c);
       }
     }
   }
-  if (dirty) await saveState();
+  for (const c of dirty) {
+    try {
+      await persistConversation(c);
+    } catch (err) {
+      reportStorageError(err);
+    }
+  }
 }
 
-async function saveState() {
-  await store.set({
-    settings: state.settings,
-    conversations: state.conversations,
-    activeId: state.activeId,
-  });
+async function persistConversation(convo) {
+  if (!convo || !convo.id) return;
+  if (removedConversationIds.has(convo.id)) return;
+  if (!state.conversations.includes(convo)) return;
+  await store.set({ [conversationKey(convo.id)]: convo });
+}
+
+async function persistActiveId() {
+  await store.set({ activeId: state.activeId });
 }
 
 let saveTimer = null;
 // Debounced save used during streaming so partial output survives a close.
-function scheduleSave() {
+function scheduleSave(convo) {
   if (saveTimer) return;
-  saveTimer = setTimeout(async () => {
+  saveTimer = setTimeout(() => {
     saveTimer = null;
-    await saveState();
+    persistConversation(convo).catch(reportStorageError);
   }, 400);
 }
 
@@ -155,7 +240,7 @@ function activeConversation() {
   return state.conversations.find((c) => c.id === state.activeId) || null;
 }
 
-function newConversation() {
+function createConversation() {
   const c = {
     id: uid(),
     title: "",
@@ -166,7 +251,13 @@ function newConversation() {
   };
   state.conversations.push(c);
   state.activeId = c.id;
-  saveState();
+  return c;
+}
+
+function newConversation() {
+  const c = createConversation();
+  persistConversation(c).catch(reportStorageError);
+  persistActiveId().catch(reportStorageError);
   render();
   els.input.focus();
   return c;
@@ -175,17 +266,80 @@ function newConversation() {
 function selectConversation(id) {
   state.activeId = id;
   els.convDrawer.classList.remove("open");
-  saveState();
+  persistActiveId().catch(reportStorageError);
   render();
 }
 
 function deleteConversation(id) {
+  removedConversationIds.add(id);
+  const wasActive = state.activeId === id;
   state.conversations = state.conversations.filter((c) => c.id !== id);
-  if (state.activeId === id) {
+  if (wasActive) {
     state.activeId = state.conversations.length ? state.conversations[state.conversations.length - 1].id : null;
   }
-  saveState();
+  if (streamingConversationId === id) stopStreaming();
+  store.remove(conversationKey(id)).catch(reportStorageError);
+  if (wasActive) persistActiveId().catch(reportStorageError);
   render();
+}
+
+function handleStorageChange(changes, area) {
+  if (area !== "local") return;
+  let settingsChanged = false;
+  let conversationsChanged = false;
+  let activeConversationChanged = false;
+  let activeConversationRemoved = false;
+
+  for (const [key, change] of Object.entries(changes)) {
+    if (key === "settings") {
+      state.settings = { ...DEFAULT_SETTINGS, ...(change.newValue || {}) };
+      settingsChanged = true;
+    } else if (key === "pendingContext") {
+      if (change.newValue) handlePendingContext(change.newValue);
+    } else if (isConversationKey(key)) {
+      const id = conversationIdFromKey(key);
+      if (change.newValue === undefined) {
+        removedConversationIds.add(id);
+        const had = state.conversations.some((c) => c.id === id);
+        if (had) state.conversations = state.conversations.filter((c) => c.id !== id);
+        if (state.activeId === id) {
+          state.activeId = state.conversations.length
+            ? state.conversations[state.conversations.length - 1].id
+            : null;
+          activeConversationRemoved = true;
+        }
+        if (had || activeConversationRemoved) conversationsChanged = true;
+        if (streamingConversationId === id) stopStreaming();
+      } else {
+        if (!change.newValue || typeof change.newValue !== "object") continue;
+        const convo = change.newValue;
+        if (!convo.id) continue;
+        if (removedConversationIds.has(id)) {
+          // A stale window tried to write back a deleted conversation.
+          store.remove(conversationKey(id)).catch(() => {});
+          continue;
+        }
+        // Don't overwrite the live object while this window is streaming it.
+        if (streamingConversationId === id) continue;
+        const idx = state.conversations.findIndex((c) => c.id === id);
+        if (idx >= 0) state.conversations[idx] = convo;
+        else state.conversations.push(convo);
+        conversationsChanged = true;
+        if (state.activeId === id) activeConversationChanged = true;
+      }
+    }
+  }
+
+  if (conversationsChanged) {
+    renderConversations();
+    if (activeConversationChanged || activeConversationRemoved) {
+      if (!streaming || state.activeId !== streamingConversationId) renderMessages();
+    }
+  }
+  if (settingsChanged) {
+    if (streaming) pendingSettingsRender = true;
+    else render();
+  }
 }
 
 function toggleDrawer() {
@@ -236,6 +390,7 @@ function renderConversations() {
 
 function renderMessages() {
   const convo = activeConversation();
+  streamContentEl = null;
   els.messages.innerHTML = "";
 
   if (!state.settings.apiKey) {
@@ -247,7 +402,11 @@ function renderMessages() {
     return;
   }
   for (const m of convo.messages) {
-    els.messages.appendChild(buildMessageEl(m));
+    const msgEl = buildMessageEl(m);
+    els.messages.appendChild(msgEl);
+    if (streaming && streamingConversationId === convo.id && m.id === streamingMessageId) {
+      streamContentEl = msgEl.querySelector(".content");
+    }
   }
   scrollToBottom();
 }
@@ -346,7 +505,7 @@ function buildPageCard(page) {
     a.href = page.url;
     a.title = page.url;
   }
-  const favUrl = isWeb ? faviconFor(page.url) : "";
+  const favUrl = safeFaviconUrl(page.favicon);
   if (favUrl) {
     const fav = document.createElement("img");
     fav.src = favUrl;
@@ -387,12 +546,10 @@ function buildSelectionCard(a) {
   return div;
 }
 
-function faviconFor(url) {
-  try {
-    return "https://www.google.com/s2/favicons?sz=32&domain=" + encodeURIComponent(new URL(url).hostname);
-  } catch (e) {
-    return "";
-  }
+function safeFaviconUrl(url) {
+  // Only display icons Firefox already gave us as a data: URL. Loading an
+  // http(s) icon URL would itself make a request to a third party.
+  return typeof url === "string" && /^data:/i.test(url) ? url : "";
 }
 
 function renderComposer() {
@@ -484,9 +641,10 @@ async function openTabPicker() {
     const btn = document.createElement("button");
     btn.className = "tab-item" + (t.active ? " active" : "");
     btn.title = t.url || "";
-    if (t.favIconUrl) {
+    const favUrl = safeFaviconUrl(t.favIconUrl);
+    if (favUrl) {
       const img = document.createElement("img");
-      img.src = t.favIconUrl;
+      img.src = favUrl;
       btn.appendChild(img);
     } else {
       const ph = document.createElement("span");
@@ -507,7 +665,13 @@ async function openTabPicker() {
 }
 
 async function addPageFromTab(tab) {
-  let page = { title: tab.title || "", url: tab.url || "", description: "", text: "" };
+  let page = {
+    title: tab.title || "",
+    url: tab.url || "",
+    description: "",
+    text: "",
+    favicon: safeFaviconUrl(tab.favIconUrl),
+  };
   try {
     const results = await browser.scripting.executeScript({
       target: { tabId: tab.id },
@@ -606,7 +770,7 @@ async function onSend() {
   streaming = true;
 
   let convo = activeConversation();
-  if (!convo) convo = newConversation();
+  if (!convo) convo = createConversation();
 
   els.input.value = "";
   autoResizeInput();
@@ -624,48 +788,70 @@ async function onSend() {
       ((attachments[0] && attachments[0].page && attachments[0].page.title) || "New chat");
     convo.titleSet = true;
   }
-  await saveState();
 
-  // Assistant placeholder bubble.
-  const asstMsg = { id: uid(), role: "assistant", content: "", ts: Date.now() };
-  convo.messages.push(asstMsg);
-  convo.updatedAt = Date.now();
-  // Persist the placeholder right away so a close/reopen keeps the full
-  // history (prompt + reply slot) even if the stream never finishes.
-  await saveState();
-  renderConversations();
-  renderMessages();
-  streamContentEl = els.messages.querySelector(".msg.assistant:last-child .content");
-
+  let asstMsg = null;
+  streamingConversationId = convo.id;
+  streamingMessageId = null;
   setStreamingUI(true);
   currentAbort = new AbortController();
 
   try {
-    const { url, headers, body } = buildApiRequest(state.settings, convo, true);
-    const full = await doStreamRequest(url, headers, body, state.settings.provider, (delta) => {
+    await persistConversation(convo);
+
+    // Assistant placeholder bubble.
+    asstMsg = { id: uid(), role: "assistant", content: "", ts: Date.now() };
+    streamingMessageId = asstMsg.id;
+    convo.messages.push(asstMsg);
+    convo.updatedAt = Date.now();
+    // Persist the placeholder right away so a close/reopen keeps the full
+    // history (prompt + reply slot) even if the stream never finishes.
+    await persistConversation(convo);
+    renderConversations();
+    renderMessages();
+
+    const { url, headers, body } = NeoProviders.buildRequest(state.settings, convo, { stream: true });
+    const result = await doStreamRequest(url, headers, body, state.settings.provider, (delta) => {
       asstMsg.content += delta;
       if (streamContentEl) setMarkdown(streamContentEl, asstMsg.content);
       scrollToBottom();
-      scheduleSave();
+      scheduleSave(convo);
     }, currentAbort.signal);
-    asstMsg.content = full;
+    asstMsg.content = result.text;
+    if (!asstMsg.content) {
+      const failure = emptyReplyError(result.stopReason);
+      if (failure) asstMsg.error = failure;
+    }
   } catch (err) {
     if (err && err.name === "AbortError") {
-      asstMsg.stopped = true;
+      if (asstMsg) asstMsg.stopped = true;
     } else {
-      asstMsg.error = err.message || "Request failed";
+      if (asstMsg) asstMsg.error = err.message || "Request failed";
+      else reportStorageError(err);
     }
-    renderMessages();
   } finally {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
     currentAbort = null;
+    streamingConversationId = null;
+    streamingMessageId = null;
     streamContentEl = null;
     setStreamingUI(false);
-    asstMsg.updatedAt = Date.now();
-    await saveState();
+    if (pendingSettingsRender) {
+      pendingSettingsRender = false;
+      render();
+    } else {
+      renderMessages();
+    }
+    if (asstMsg) {
+      asstMsg.updatedAt = Date.now();
+      try {
+        await persistConversation(convo);
+      } catch (err) {
+        reportStorageError(err);
+      }
+    }
   }
 }
 
@@ -675,116 +861,12 @@ function stopStreaming() {
 
 /* ======================== API request building =========================== */
 
-function attachmentsOf(m, type) {
-  return (m.attachments || []).filter((a) => a.type === type);
-}
-
-function buildContextText(m) {
-  const lines = [];
-  for (const a of attachmentsOf(m, "page")) {
-    const p = a.page || {};
-    lines.push("[Webpage]\nTitle: " + (p.title || "") + "\nURL: " + (p.url || ""));
-    if (p.description) lines.push("Description: " + p.description);
-    if (p.text) lines.push("Page content:\n" + p.text);
+function emptyReplyError(stopReason) {
+  if (stopReason === "refusal") return "The model refused to answer this request.";
+  if (stopReason === "max_tokens" || stopReason === "length") {
+    return "The response hit the max tokens limit before producing any text. Increase Max tokens in Settings.";
   }
-  for (const s of attachmentsOf(m, "selection")) {
-    lines.push(
-      "[Selected text" + (s.page && s.page.title ? " from " + s.page.title : "") + "]\n" + (s.text || ""),
-    );
-  }
-  return lines.join("\n\n");
-}
-
-function parseDataUrl(dataUrl) {
-  const m = String(dataUrl).match(/^data:([^;,]+);base64,([\s\S]*)$/);
-  return m ? { mediaType: m[1], data: m[2] } : { mediaType: "image/png", data: String(dataUrl) };
-}
-
-function openaiContent(m) {
-  const images = attachmentsOf(m, "image");
-  const context = buildContextText(m);
-  let text = m.content || "";
-  if (context) text = (text ? text + "\n\n" : "") + context;
-  if (!images.length) return text;
-  const parts = [{ type: "text", text }];
-  for (const img of images) {
-    parts.push({ type: "image_url", image_url: { url: img.dataUrl } });
-  }
-  return parts;
-}
-
-function anthropicContent(m) {
-  const parts = [];
-  const context = buildContextText(m);
-  let text = m.content || "";
-  if (context) text = (text ? text + "\n\n" : "") + context;
-  if (text) parts.push({ type: "text", text });
-  for (const img of attachmentsOf(m, "image")) {
-    const parsed = parseDataUrl(img.dataUrl);
-    parts.push({
-      type: "image",
-      source: { type: "base64", media_type: parsed.mediaType, data: parsed.data },
-    });
-  }
-  if (!parts.length) parts.push({ type: "text", text: "" });
-  return parts;
-}
-
-function buildApiRequest(settings, convo, stream) {
-  const provider = settings.provider === "anthropic" ? "anthropic" : "openai";
-  // Skip assistant turns with no text: the placeholder for the reply being
-  // requested, and replies that failed or were interrupted.
-  const history = convo.messages.filter(
-    (m) => m.role === "user" || (m.role === "assistant" && m.content),
-  );
-
-  if (provider === "anthropic") {
-    const base = settings.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
-    const messages = history.map((m) => ({ role: m.role, content: anthropicContent(m) }));
-    return {
-      url: base + "/v1/messages",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": settings.apiKey,
-        "anthropic-version": "2023-06-01",
-        // Required by Anthropic for requests that carry a browser Origin.
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: settings.model,
-        max_tokens: Number(settings.maxTokens) || 4096,
-        temperature: clamp(Number(settings.temperature) || 0.7, 0, 1),
-        system: settings.systemPrompt || "",
-        messages,
-        stream,
-      }),
-    };
-  }
-
-  const base = settings.baseUrl.replace(/\/+$/, "");
-  const messages = [];
-  if (settings.systemPrompt) messages.push({ role: "system", content: settings.systemPrompt });
-  for (const m of history) {
-    messages.push({ role: m.role, content: openaiContent(m) });
-  }
-  return {
-    url: base + "/chat/completions",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + settings.apiKey,
-    },
-    body: JSON.stringify({
-      model: settings.model,
-      temperature: Number(settings.temperature) || 0.7,
-      max_tokens: Number(settings.maxTokens) || 4096,
-      stream,
-      messages,
-    }),
-  };
-}
-
-function clamp(v, lo, hi) {
-  return Math.min(hi, Math.max(lo, v));
+  return "";
 }
 
 /* =========================== streaming ================================== */
@@ -803,7 +885,7 @@ async function doStreamRequest(url, headers, body, provider, onDelta, signal) {
   const data = await resp.json();
   const text = extractTextFromJson(data, provider);
   if (text) onDelta(text);
-  return text;
+  return { text, stopReason: extractStopReasonFromJson(data, provider) };
 }
 
 async function readSSE(resp, provider, onDelta) {
@@ -811,6 +893,7 @@ async function readSSE(resp, provider, onDelta) {
   const decoder = new TextDecoder();
   let buffer = "";
   let full = "";
+  let stopReason = null;
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -820,43 +903,56 @@ async function readSSE(resp, provider, onDelta) {
       const line = buffer.slice(0, idx).replace(/\r$/, "");
       buffer = buffer.slice(idx + 1);
       const chunk = handleSSELine(line, provider);
-      if (chunk) {
-        full += chunk;
-        onDelta(chunk);
+      if (chunk.stopReason) stopReason = chunk.stopReason;
+      if (chunk.text) {
+        full += chunk.text;
+        onDelta(chunk.text);
       }
     }
   }
-  return full;
+  return { text: full, stopReason };
 }
 
 function handleSSELine(line, provider) {
-  if (!line) return "";
+  const empty = { text: "", stopReason: null };
+  if (!line) return empty;
   if (provider === "anthropic") {
-    if (!line.startsWith("data:")) return "";
+    if (!line.startsWith("data:")) return empty;
     const raw = line.slice(5).trim();
-    if (!raw) return "";
+    if (!raw) return empty;
     let obj;
-    try { obj = JSON.parse(raw); } catch (e) { return ""; }
+    try { obj = JSON.parse(raw); } catch (e) { return empty; }
     if (obj.type === "content_block_delta" && obj.delta && obj.delta.type === "text_delta") {
-      return obj.delta.text || "";
+      return { text: obj.delta.text || "", stopReason: null };
+    }
+    if (obj.type === "message_delta" && obj.delta && obj.delta.stop_reason) {
+      return { text: "", stopReason: obj.delta.stop_reason };
+    }
+    if (obj.type === "message_start" && obj.message && obj.message.stop_reason) {
+      return { text: "", stopReason: obj.message.stop_reason };
     }
     if (obj.type === "error") {
       throw new Error((obj.error && obj.error.message) || "Stream error");
     }
-    return "";
+    return empty;
   }
   // OpenAI-compatible SSE
-  if (!line.startsWith("data:")) return "";
+  if (!line.startsWith("data:")) return empty;
   const raw = line.slice(5).trim();
-  if (!raw || raw === "[DONE]") return "";
+  if (!raw || raw === "[DONE]") return empty;
   let obj;
-  try { obj = JSON.parse(raw); } catch (e) { return ""; }
+  try { obj = JSON.parse(raw); } catch (e) { return empty; }
   if (obj.error) throw new Error(obj.error.message || "Stream error");
-  const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
-  if (delta && typeof delta.content === "string" && delta.content) {
-    return delta.content;
+  const choice = obj.choices && obj.choices[0];
+  const delta = choice && choice.delta;
+  let text = "";
+  if (delta && typeof delta.content === "string") text = delta.content;
+  else if (delta && typeof delta.refusal === "string") text = delta.refusal;
+  let stopReason = (choice && choice.finish_reason) || null;
+  if (delta && typeof delta.refusal === "string" && delta.refusal) {
+    stopReason = "refusal";
   }
-  return "";
+  return { text, stopReason };
 }
 
 function extractTextFromJson(data, provider) {
@@ -872,6 +968,15 @@ function extractTextFromJson(data, provider) {
   }
   const c = data.choices && data.choices[0];
   return (c && c.message && c.message.content) || "";
+}
+
+function extractStopReasonFromJson(data, provider) {
+  if (!data) return null;
+  if (provider === "anthropic") return data.stop_reason || null;
+  const c = data.choices && data.choices[0];
+  if (!c) return null;
+  if (c.message && c.message.refusal) return "refusal";
+  return c.finish_reason || null;
 }
 
 function summarizeError(text) {
@@ -904,14 +1009,7 @@ function setMarkdown(el, src) {
 
 function markdown(src) {
   if (!src) return "";
-  const codeStore = [];
-  const text = String(src).replace(/```([\w+-]*)\n([\s\S]*?)```/g, (m, lang, code) => {
-    const i = codeStore.length;
-    codeStore.push({ lang: (lang || "").trim(), code: code.replace(/\n$/, "") });
-    return "\n@@CODE" + i + "@@\n";
-  });
-
-  const lines = text.split("\n");
+  const text = String(src);
   const out = [];
   let para = [];
   let listType = null;
@@ -928,53 +1026,64 @@ function markdown(src) {
     }
   };
 
-  for (const line of lines) {
-    const t = line.trim();
-    if (/^@@CODE\d+@@$/.test(t)) {
-      flushPara(); flushList();
-      out.push(renderCodeBlock(t, codeStore));
-      continue;
+  const processChunk = (chunk) => {
+    if (!chunk) return;
+    const lines = chunk.split("\n");
+    for (const line of lines) {
+      const t = line.trim();
+      if (/^-{3,}$/.test(t)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+      const heading = t.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        flushPara(); flushList();
+        out.push("<h" + heading[1].length + ">" + inline(heading[2]) + "</h" + heading[1].length + ">");
+        continue;
+      }
+      if (/^>\s?/.test(t)) {
+        flushPara(); flushList();
+        out.push("<blockquote>" + inline(t.replace(/^>\s?/, "")) + "</blockquote>");
+        continue;
+      }
+      const ul = t.match(/^[-*+]\s+(.*)$/);
+      const ol = t.match(/^\d+[.)]\s+(.*)$/);
+      if (ul) {
+        flushPara();
+        if (listType !== "ul") { flushList(); listType = "ul"; }
+        listBuf.push("<li>" + inline(ul[1]) + "</li>");
+        continue;
+      }
+      if (ol) {
+        flushPara();
+        if (listType !== "ol") { flushList(); listType = "ol"; }
+        listBuf.push("<li>" + inline(ol[1]) + "</li>");
+        continue;
+      }
+      if (t === "") { flushPara(); flushList(); continue; }
+      flushList();
+      para.push(t);
     }
-    if (/^-{3,}$/.test(t)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    const heading = t.match(/^(#{1,6})\s+(.*)$/);
-    if (heading) {
-      flushPara(); flushList();
-      out.push("<h" + heading[1].length + ">" + inline(heading[2]) + "</h" + heading[1].length + ">");
-      continue;
-    }
-    if (/^>\s?/.test(t)) {
-      flushPara(); flushList();
-      out.push("<blockquote>" + inline(t.replace(/^>\s?/, "")) + "</blockquote>");
-      continue;
-    }
-    const ul = t.match(/^[-*+]\s+(.*)$/);
-    const ol = t.match(/^\d+[.)]\s+(.*)$/);
-    if (ul) {
-      flushPara();
-      if (listType !== "ul") { flushList(); listType = "ul"; }
-      listBuf.push("<li>" + inline(ul[1]) + "</li>");
-      continue;
-    }
-    if (ol) {
-      flushPara();
-      if (listType !== "ol") { flushList(); listType = "ol"; }
-      listBuf.push("<li>" + inline(ol[1]) + "</li>");
-      continue;
-    }
-    if (t === "") { flushPara(); flushList(); continue; }
+  };
+
+  // Split around fenced code blocks instead of using text placeholders, so
+  // text such as "@@CODE0@@" in a reply can never collide with a code block.
+  const codeRe = /```([\w+-]*)\n([\s\S]*?)```/g;
+  let last = 0;
+  let match;
+  while ((match = codeRe.exec(text))) {
+    processChunk(text.slice(last, match.index));
+    flushPara();
     flushList();
-    para.push(t);
+    out.push(renderCodeBlock((match[1] || "").trim(), match[2].replace(/\n$/, "")));
+    last = codeRe.lastIndex;
   }
+  processChunk(text.slice(last));
   flushPara();
   flushList();
   return out.join("");
 }
 
-function renderCodeBlock(token, store) {
-  const m = token.match(/^@@CODE(\d+)@@$/);
-  const b = store[Number(m[1])];
-  const langLabel = b.lang ? '<span class="code-lang">' + escapeHtml(b.lang) + "</span>" : "";
-  return '<pre class="code-block">' + langLabel + "<code>" + escapeHtml(b.code) + "</code></pre>";
+function renderCodeBlock(lang, code) {
+  const langLabel = lang ? '<span class="code-lang">' + escapeHtml(lang) + "</span>" : "";
+  return '<pre class="code-block">' + langLabel + "<code>" + escapeHtml(code) + "</code></pre>";
 }
 
 function inline(s) {
