@@ -16,12 +16,10 @@ const PROVIDERS = {
   anthropic: {
     baseUrl: "https://api.anthropic.com",
     models: [
-      "claude-sonnet-4-20250514",
-      "claude-opus-4-20250514",
-      "claude-3-7-sonnet-latest",
-      "claude-3-5-sonnet-latest",
-      "claude-3-5-haiku-latest",
-      "claude-3-haiku-20240307",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-fable-5-2",
     ],
   },
 };
@@ -44,7 +42,7 @@ function $(id) { return document.getElementById(id); }
 document.addEventListener("DOMContentLoaded", init);
 
 async function init() {
-  ["provider", "baseUrl", "apiKey", "model", "customModel", "systemPrompt", "temperature", "maxTokens", "saveBtn", "testBtn", "status", "showKey"].forEach(
+  ["provider", "baseUrl", "apiKey", "model", "customModel", "systemPrompt", "temperature", "temperatureField", "maxTokens", "saveBtn", "testBtn", "status", "showKey"].forEach(
     (id) => (els[id] = $(id)),
   );
 
@@ -90,7 +88,12 @@ function onProviderChange() {
   els.customModel.value = "";
   populateModels(els.provider.value);
   els.model.value = p.models[0];
+  updateTemperatureVisibility(els.provider.value);
   onModelChange();
+}
+
+function updateTemperatureVisibility(provider) {
+  els.temperatureField.classList.toggle("hidden", provider === "anthropic");
 }
 
 function fill(s) {
@@ -104,12 +107,14 @@ function fill(s) {
   setOpenMode(s.openMode === "popup" ? "popup" : "sidebar");
 
   populateModels(provider);
-  if (s.model && PROVIDERS[provider].models.includes(s.model)) {
-    els.model.value = s.model;
+  const model = NeoProviders.normalizeModel(provider, s.model);
+  if (model && PROVIDERS[provider].models.includes(model)) {
+    els.model.value = model;
   } else {
     els.model.value = CUSTOM_MODEL;
-    els.customModel.value = s.model || "";
+    els.customModel.value = model || "";
   }
+  updateTemperatureVisibility(provider);
   onModelChange();
 }
 
@@ -126,6 +131,8 @@ function setOpenMode(mode) {
 
 function current() {
   const model = els.model.value === CUSTOM_MODEL ? els.customModel.value.trim() : els.model.value;
+  const temperature = parseFloat(els.temperature.value);
+  const maxTokens = parseInt(els.maxTokens.value, 10);
   return {
     provider: els.provider.value,
     openMode: readOpenMode(),
@@ -133,8 +140,8 @@ function current() {
     apiKey: els.apiKey.value.trim(),
     model,
     systemPrompt: els.systemPrompt.value,
-    temperature: parseFloat(els.temperature.value) || 0.7,
-    maxTokens: parseInt(els.maxTokens.value, 10) || 4096,
+    temperature: Number.isFinite(temperature) ? temperature : 0.7,
+    maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 4096,
   };
 }
 
@@ -164,7 +171,11 @@ async function test() {
   els.testBtn.disabled = true;
   els.testBtn.textContent = "Testing…";
   try {
-    const { url, headers, body } = buildTestRequest(s);
+    const { url, headers, body } = NeoProviders.buildRequest(
+      s,
+      { messages: [{ role: "user", content: "ping" }] },
+      { stream: false, maxTokens: 16, systemPrompt: "" },
+    );
     const resp = await fetch(url, { method: "POST", headers, body });
     if (!resp.ok) {
       const t = await resp.text();
@@ -177,41 +188,6 @@ async function test() {
     els.testBtn.disabled = false;
     els.testBtn.textContent = "Test connection";
   }
-}
-
-function buildTestRequest(s) {
-  if (s.provider === "anthropic") {
-    const base = s.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
-    return {
-      url: base + "/v1/messages",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": s.apiKey,
-        "anthropic-version": "2023-06-01",
-        // Required by Anthropic for requests that carry a browser Origin.
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: s.model,
-        max_tokens: 16,
-        system: "",
-        messages: [{ role: "user", content: "ping" }],
-      }),
-    };
-  }
-  const base = s.baseUrl.replace(/\/+$/, "");
-  return {
-    url: base + "/chat/completions",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + s.apiKey,
-    },
-    body: JSON.stringify({
-      model: s.model,
-      max_tokens: 16,
-      messages: [{ role: "user", content: "ping" }],
-    }),
-  };
 }
 
 function summarizeError(text) {

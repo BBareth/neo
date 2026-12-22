@@ -641,14 +641,21 @@ async function onSend() {
   currentAbort = new AbortController();
 
   try {
-    const { url, headers, body } = buildApiRequest(state.settings, convo, true);
-    const full = await doStreamRequest(url, headers, body, state.settings.provider, (delta) => {
+    const { url, headers, body } = NeoProviders.buildRequest(state.settings, convo, { stream: true });
+    const result = await doStreamRequest(url, headers, body, state.settings.provider, (delta) => {
       asstMsg.content += delta;
       if (streamContentEl) setMarkdown(streamContentEl, asstMsg.content);
       scrollToBottom();
       scheduleSave();
     }, currentAbort.signal);
-    asstMsg.content = full;
+    asstMsg.content = result.text;
+    if (!asstMsg.content) {
+      const failure = emptyReplyError(result.stopReason);
+      if (failure) {
+        asstMsg.error = failure;
+        renderMessages();
+      }
+    }
   } catch (err) {
     if (err && err.name === "AbortError") {
       asstMsg.stopped = true;
@@ -675,116 +682,12 @@ function stopStreaming() {
 
 /* ======================== API request building =========================== */
 
-function attachmentsOf(m, type) {
-  return (m.attachments || []).filter((a) => a.type === type);
-}
-
-function buildContextText(m) {
-  const lines = [];
-  for (const a of attachmentsOf(m, "page")) {
-    const p = a.page || {};
-    lines.push("[Webpage]\nTitle: " + (p.title || "") + "\nURL: " + (p.url || ""));
-    if (p.description) lines.push("Description: " + p.description);
-    if (p.text) lines.push("Page content:\n" + p.text);
+function emptyReplyError(stopReason) {
+  if (stopReason === "refusal") return "The model refused to answer this request.";
+  if (stopReason === "max_tokens" || stopReason === "length") {
+    return "The response hit the max tokens limit before producing any text. Increase Max tokens in Settings.";
   }
-  for (const s of attachmentsOf(m, "selection")) {
-    lines.push(
-      "[Selected text" + (s.page && s.page.title ? " from " + s.page.title : "") + "]\n" + (s.text || ""),
-    );
-  }
-  return lines.join("\n\n");
-}
-
-function parseDataUrl(dataUrl) {
-  const m = String(dataUrl).match(/^data:([^;,]+);base64,([\s\S]*)$/);
-  return m ? { mediaType: m[1], data: m[2] } : { mediaType: "image/png", data: String(dataUrl) };
-}
-
-function openaiContent(m) {
-  const images = attachmentsOf(m, "image");
-  const context = buildContextText(m);
-  let text = m.content || "";
-  if (context) text = (text ? text + "\n\n" : "") + context;
-  if (!images.length) return text;
-  const parts = [{ type: "text", text }];
-  for (const img of images) {
-    parts.push({ type: "image_url", image_url: { url: img.dataUrl } });
-  }
-  return parts;
-}
-
-function anthropicContent(m) {
-  const parts = [];
-  const context = buildContextText(m);
-  let text = m.content || "";
-  if (context) text = (text ? text + "\n\n" : "") + context;
-  if (text) parts.push({ type: "text", text });
-  for (const img of attachmentsOf(m, "image")) {
-    const parsed = parseDataUrl(img.dataUrl);
-    parts.push({
-      type: "image",
-      source: { type: "base64", media_type: parsed.mediaType, data: parsed.data },
-    });
-  }
-  if (!parts.length) parts.push({ type: "text", text: "" });
-  return parts;
-}
-
-function buildApiRequest(settings, convo, stream) {
-  const provider = settings.provider === "anthropic" ? "anthropic" : "openai";
-  // Skip assistant turns with no text: the placeholder for the reply being
-  // requested, and replies that failed or were interrupted.
-  const history = convo.messages.filter(
-    (m) => m.role === "user" || (m.role === "assistant" && m.content),
-  );
-
-  if (provider === "anthropic") {
-    const base = settings.baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
-    const messages = history.map((m) => ({ role: m.role, content: anthropicContent(m) }));
-    return {
-      url: base + "/v1/messages",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": settings.apiKey,
-        "anthropic-version": "2023-06-01",
-        // Required by Anthropic for requests that carry a browser Origin.
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: settings.model,
-        max_tokens: Number(settings.maxTokens) || 4096,
-        temperature: clamp(Number(settings.temperature) || 0.7, 0, 1),
-        system: settings.systemPrompt || "",
-        messages,
-        stream,
-      }),
-    };
-  }
-
-  const base = settings.baseUrl.replace(/\/+$/, "");
-  const messages = [];
-  if (settings.systemPrompt) messages.push({ role: "system", content: settings.systemPrompt });
-  for (const m of history) {
-    messages.push({ role: m.role, content: openaiContent(m) });
-  }
-  return {
-    url: base + "/chat/completions",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + settings.apiKey,
-    },
-    body: JSON.stringify({
-      model: settings.model,
-      temperature: Number(settings.temperature) || 0.7,
-      max_tokens: Number(settings.maxTokens) || 4096,
-      stream,
-      messages,
-    }),
-  };
-}
-
-function clamp(v, lo, hi) {
-  return Math.min(hi, Math.max(lo, v));
+  return "";
 }
 
 /* =========================== streaming ================================== */
@@ -803,7 +706,7 @@ async function doStreamRequest(url, headers, body, provider, onDelta, signal) {
   const data = await resp.json();
   const text = extractTextFromJson(data, provider);
   if (text) onDelta(text);
-  return text;
+  return { text, stopReason: extractStopReasonFromJson(data, provider) };
 }
 
 async function readSSE(resp, provider, onDelta) {
@@ -811,6 +714,7 @@ async function readSSE(resp, provider, onDelta) {
   const decoder = new TextDecoder();
   let buffer = "";
   let full = "";
+  let stopReason = null;
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -820,43 +724,56 @@ async function readSSE(resp, provider, onDelta) {
       const line = buffer.slice(0, idx).replace(/\r$/, "");
       buffer = buffer.slice(idx + 1);
       const chunk = handleSSELine(line, provider);
-      if (chunk) {
-        full += chunk;
-        onDelta(chunk);
+      if (chunk.stopReason) stopReason = chunk.stopReason;
+      if (chunk.text) {
+        full += chunk.text;
+        onDelta(chunk.text);
       }
     }
   }
-  return full;
+  return { text: full, stopReason };
 }
 
 function handleSSELine(line, provider) {
-  if (!line) return "";
+  const empty = { text: "", stopReason: null };
+  if (!line) return empty;
   if (provider === "anthropic") {
-    if (!line.startsWith("data:")) return "";
+    if (!line.startsWith("data:")) return empty;
     const raw = line.slice(5).trim();
-    if (!raw) return "";
+    if (!raw) return empty;
     let obj;
-    try { obj = JSON.parse(raw); } catch (e) { return ""; }
+    try { obj = JSON.parse(raw); } catch (e) { return empty; }
     if (obj.type === "content_block_delta" && obj.delta && obj.delta.type === "text_delta") {
-      return obj.delta.text || "";
+      return { text: obj.delta.text || "", stopReason: null };
+    }
+    if (obj.type === "message_delta" && obj.delta && obj.delta.stop_reason) {
+      return { text: "", stopReason: obj.delta.stop_reason };
+    }
+    if (obj.type === "message_start" && obj.message && obj.message.stop_reason) {
+      return { text: "", stopReason: obj.message.stop_reason };
     }
     if (obj.type === "error") {
       throw new Error((obj.error && obj.error.message) || "Stream error");
     }
-    return "";
+    return empty;
   }
   // OpenAI-compatible SSE
-  if (!line.startsWith("data:")) return "";
+  if (!line.startsWith("data:")) return empty;
   const raw = line.slice(5).trim();
-  if (!raw || raw === "[DONE]") return "";
+  if (!raw || raw === "[DONE]") return empty;
   let obj;
-  try { obj = JSON.parse(raw); } catch (e) { return ""; }
+  try { obj = JSON.parse(raw); } catch (e) { return empty; }
   if (obj.error) throw new Error(obj.error.message || "Stream error");
-  const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
-  if (delta && typeof delta.content === "string" && delta.content) {
-    return delta.content;
+  const choice = obj.choices && obj.choices[0];
+  const delta = choice && choice.delta;
+  let text = "";
+  if (delta && typeof delta.content === "string") text = delta.content;
+  else if (delta && typeof delta.refusal === "string") text = delta.refusal;
+  let stopReason = (choice && choice.finish_reason) || null;
+  if (delta && typeof delta.refusal === "string" && delta.refusal) {
+    stopReason = "refusal";
   }
-  return "";
+  return { text, stopReason };
 }
 
 function extractTextFromJson(data, provider) {
@@ -872,6 +789,15 @@ function extractTextFromJson(data, provider) {
   }
   const c = data.choices && data.choices[0];
   return (c && c.message && c.message.content) || "";
+}
+
+function extractStopReasonFromJson(data, provider) {
+  if (!data) return null;
+  if (provider === "anthropic") return data.stop_reason || null;
+  const c = data.choices && data.choices[0];
+  if (!c) return null;
+  if (c.message && c.message.refusal) return "refusal";
+  return c.finish_reason || null;
 }
 
 function summarizeError(text) {

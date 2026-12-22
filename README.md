@@ -105,6 +105,10 @@ Temporary add-ons are removed when Firefox restarts.
 5. Choose an **Open mode**: **Sidebar** (stays docked on the right) or
    **Popup** (closes when you click away).
 
+Anthropic rejects `temperature`, so Neo doesn't send one and hides the field
+for it. OpenAI's reasoning models (`o1`/`o3`/`o4` and `gpt-5` families) use
+`max_completion_tokens` and also ignore temperature.
+
 Screenshots need a vision-capable model, such as `gpt-4o` or any current
 Claude model.
 
@@ -164,6 +168,7 @@ loading. Settings, conversations and attachments all live in
 ```
 manifest.json          extension manifest (MV3)
 background.js          toolbar / shortcut handling, open mode, context menus
+shared/providers.js    request builder shared by the chat and Test connection
 sidebar/               chat UI: conversations, attachments, streaming, Markdown
 popup/                 the same UI sized as a popup
 options/               provider, model and API key settings
@@ -187,7 +192,13 @@ npx web-ext build --overwrite-dest    # package to web-ext-artifacts/*.zip for A
 ```
 
 `web-ext` reads [`web-ext-config.mjs`](./web-ext-config.mjs), which keeps the
-repo's docs and tooling out of the package.
+repo's docs, tests and tooling out of the package.
+
+Run the tests with Node's built-in runner (no dependencies):
+
+```bash
+node --test
+```
 
 Regenerate the icons (needs Pillow):
 
