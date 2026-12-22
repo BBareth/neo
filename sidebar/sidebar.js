@@ -34,6 +34,8 @@ let streaming = false;
 let currentAbort = null;
 let streamContentEl = null;
 let streamingConversationId = null;
+let streamingMessageId = null;
+let pendingSettingsRender = false;
 const removedConversationIds = new Set();
 
 const els = {};
@@ -283,6 +285,7 @@ function deleteConversation(id) {
 
 function handleStorageChange(changes, area) {
   if (area !== "local") return;
+  let settingsChanged = false;
   let conversationsChanged = false;
   let activeConversationChanged = false;
   let activeConversationRemoved = false;
@@ -290,6 +293,7 @@ function handleStorageChange(changes, area) {
   for (const [key, change] of Object.entries(changes)) {
     if (key === "settings") {
       state.settings = { ...DEFAULT_SETTINGS, ...(change.newValue || {}) };
+      settingsChanged = true;
     } else if (key === "pendingContext") {
       if (change.newValue) handlePendingContext(change.newValue);
     } else if (isConversationKey(key)) {
@@ -331,6 +335,10 @@ function handleStorageChange(changes, area) {
     if (activeConversationChanged || activeConversationRemoved) {
       if (!streaming || state.activeId !== streamingConversationId) renderMessages();
     }
+  }
+  if (settingsChanged) {
+    if (streaming) pendingSettingsRender = true;
+    else render();
   }
 }
 
@@ -382,6 +390,7 @@ function renderConversations() {
 
 function renderMessages() {
   const convo = activeConversation();
+  streamContentEl = null;
   els.messages.innerHTML = "";
 
   if (!state.settings.apiKey) {
@@ -393,7 +402,11 @@ function renderMessages() {
     return;
   }
   for (const m of convo.messages) {
-    els.messages.appendChild(buildMessageEl(m));
+    const msgEl = buildMessageEl(m);
+    els.messages.appendChild(msgEl);
+    if (streaming && streamingConversationId === convo.id && m.id === streamingMessageId) {
+      streamContentEl = msgEl.querySelector(".content");
+    }
   }
   scrollToBottom();
 }
@@ -778,6 +791,7 @@ async function onSend() {
 
   let asstMsg = null;
   streamingConversationId = convo.id;
+  streamingMessageId = null;
   setStreamingUI(true);
   currentAbort = new AbortController();
 
@@ -786,6 +800,7 @@ async function onSend() {
 
     // Assistant placeholder bubble.
     asstMsg = { id: uid(), role: "assistant", content: "", ts: Date.now() };
+    streamingMessageId = asstMsg.id;
     convo.messages.push(asstMsg);
     convo.updatedAt = Date.now();
     // Persist the placeholder right away so a close/reopen keeps the full
@@ -793,7 +808,6 @@ async function onSend() {
     await persistConversation(convo);
     renderConversations();
     renderMessages();
-    streamContentEl = els.messages.querySelector(".msg.assistant:last-child .content");
 
     const { url, headers, body } = NeoProviders.buildRequest(state.settings, convo, { stream: true });
     const result = await doStreamRequest(url, headers, body, state.settings.provider, (delta) => {
@@ -825,6 +839,7 @@ async function onSend() {
     }
     currentAbort = null;
     streamingConversationId = null;
+    streamingMessageId = null;
     streamContentEl = null;
     setStreamingUI(false);
     if (asstMsg) {
@@ -835,7 +850,12 @@ async function onSend() {
         reportStorageError(err);
       }
     }
-    renderMessages();
+    if (pendingSettingsRender) {
+      pendingSettingsRender = false;
+      render();
+    } else {
+      renderMessages();
+    }
   }
 }
 
@@ -993,14 +1013,7 @@ function setMarkdown(el, src) {
 
 function markdown(src) {
   if (!src) return "";
-  const codeStore = [];
-  const text = String(src).replace(/```([\w+-]*)\n([\s\S]*?)```/g, (m, lang, code) => {
-    const i = codeStore.length;
-    codeStore.push({ lang: (lang || "").trim(), code: code.replace(/\n$/, "") });
-    return "\n@@CODE" + i + "@@\n";
-  });
-
-  const lines = text.split("\n");
+  const text = String(src);
   const out = [];
   let para = [];
   let listType = null;
@@ -1017,53 +1030,64 @@ function markdown(src) {
     }
   };
 
-  for (const line of lines) {
-    const t = line.trim();
-    if (/^@@CODE\d+@@$/.test(t)) {
-      flushPara(); flushList();
-      out.push(renderCodeBlock(t, codeStore));
-      continue;
+  const processChunk = (chunk) => {
+    if (!chunk) return;
+    const lines = chunk.split("\n");
+    for (const line of lines) {
+      const t = line.trim();
+      if (/^-{3,}$/.test(t)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+      const heading = t.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        flushPara(); flushList();
+        out.push("<h" + heading[1].length + ">" + inline(heading[2]) + "</h" + heading[1].length + ">");
+        continue;
+      }
+      if (/^>\s?/.test(t)) {
+        flushPara(); flushList();
+        out.push("<blockquote>" + inline(t.replace(/^>\s?/, "")) + "</blockquote>");
+        continue;
+      }
+      const ul = t.match(/^[-*+]\s+(.*)$/);
+      const ol = t.match(/^\d+[.)]\s+(.*)$/);
+      if (ul) {
+        flushPara();
+        if (listType !== "ul") { flushList(); listType = "ul"; }
+        listBuf.push("<li>" + inline(ul[1]) + "</li>");
+        continue;
+      }
+      if (ol) {
+        flushPara();
+        if (listType !== "ol") { flushList(); listType = "ol"; }
+        listBuf.push("<li>" + inline(ol[1]) + "</li>");
+        continue;
+      }
+      if (t === "") { flushPara(); flushList(); continue; }
+      flushList();
+      para.push(t);
     }
-    if (/^-{3,}$/.test(t)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    const heading = t.match(/^(#{1,6})\s+(.*)$/);
-    if (heading) {
-      flushPara(); flushList();
-      out.push("<h" + heading[1].length + ">" + inline(heading[2]) + "</h" + heading[1].length + ">");
-      continue;
-    }
-    if (/^>\s?/.test(t)) {
-      flushPara(); flushList();
-      out.push("<blockquote>" + inline(t.replace(/^>\s?/, "")) + "</blockquote>");
-      continue;
-    }
-    const ul = t.match(/^[-*+]\s+(.*)$/);
-    const ol = t.match(/^\d+[.)]\s+(.*)$/);
-    if (ul) {
-      flushPara();
-      if (listType !== "ul") { flushList(); listType = "ul"; }
-      listBuf.push("<li>" + inline(ul[1]) + "</li>");
-      continue;
-    }
-    if (ol) {
-      flushPara();
-      if (listType !== "ol") { flushList(); listType = "ol"; }
-      listBuf.push("<li>" + inline(ol[1]) + "</li>");
-      continue;
-    }
-    if (t === "") { flushPara(); flushList(); continue; }
+  };
+
+  // Split around fenced code blocks instead of using text placeholders, so
+  // text such as "@@CODE0@@" in a reply can never collide with a code block.
+  const codeRe = /```([\w+-]*)\n([\s\S]*?)```/g;
+  let last = 0;
+  let match;
+  while ((match = codeRe.exec(text))) {
+    processChunk(text.slice(last, match.index));
+    flushPara();
     flushList();
-    para.push(t);
+    out.push(renderCodeBlock((match[1] || "").trim(), match[2].replace(/\n$/, "")));
+    last = codeRe.lastIndex;
   }
+  processChunk(text.slice(last));
   flushPara();
   flushList();
   return out.join("");
 }
 
-function renderCodeBlock(token, store) {
-  const m = token.match(/^@@CODE(\d+)@@$/);
-  const b = store[Number(m[1])];
-  const langLabel = b.lang ? '<span class="code-lang">' + escapeHtml(b.lang) + "</span>" : "";
-  return '<pre class="code-block">' + langLabel + "<code>" + escapeHtml(b.code) + "</code></pre>";
+function renderCodeBlock(lang, code) {
+  const langLabel = lang ? '<span class="code-lang">' + escapeHtml(lang) + "</span>" : "";
+  return '<pre class="code-block">' + langLabel + "<code>" + escapeHtml(code) + "</code></pre>";
 }
 
 function inline(s) {
