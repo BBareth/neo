@@ -1,6 +1,6 @@
 # Privacy policy — Neo AI Sidebar
 
-_Last updated: 2026-10-29_
+_Last updated: 2026-12-22_
 
 Neo is a Firefox extension that lets you chat with an AI provider **you**
 choose, using **your own** API key. It has no server of its own, no account,
@@ -36,6 +36,10 @@ request contains:
 Neo never reads a page, takes a screenshot, or sends anything on its own.
 Each of these happens only when you click 📄, 📷, a right-click **Neo** menu
 item, or **Send**.
+
+Neo never loads remote icons or other third-party assets. A page icon is
+shown only when Firefox already provides it as a local `data:` URL; otherwise
+Neo shows a local placeholder.
 
 What the provider does with that data is governed by **their** privacy policy
 and terms, not this one. Read them before you send personal or sensitive

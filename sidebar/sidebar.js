@@ -346,7 +346,7 @@ function buildPageCard(page) {
     a.href = page.url;
     a.title = page.url;
   }
-  const favUrl = isWeb ? faviconFor(page.url) : "";
+  const favUrl = safeFaviconUrl(page.favicon);
   if (favUrl) {
     const fav = document.createElement("img");
     fav.src = favUrl;
@@ -387,12 +387,10 @@ function buildSelectionCard(a) {
   return div;
 }
 
-function faviconFor(url) {
-  try {
-    return "https://www.google.com/s2/favicons?sz=32&domain=" + encodeURIComponent(new URL(url).hostname);
-  } catch (e) {
-    return "";
-  }
+function safeFaviconUrl(url) {
+  // Only display icons Firefox already gave us as a data: URL. Loading an
+  // http(s) icon URL would itself make a request to a third party.
+  return typeof url === "string" && /^data:/i.test(url) ? url : "";
 }
 
 function renderComposer() {
@@ -484,9 +482,10 @@ async function openTabPicker() {
     const btn = document.createElement("button");
     btn.className = "tab-item" + (t.active ? " active" : "");
     btn.title = t.url || "";
-    if (t.favIconUrl) {
+    const favUrl = safeFaviconUrl(t.favIconUrl);
+    if (favUrl) {
       const img = document.createElement("img");
-      img.src = t.favIconUrl;
+      img.src = favUrl;
       btn.appendChild(img);
     } else {
       const ph = document.createElement("span");
@@ -507,7 +506,13 @@ async function openTabPicker() {
 }
 
 async function addPageFromTab(tab) {
-  let page = { title: tab.title || "", url: tab.url || "", description: "", text: "" };
+  let page = {
+    title: tab.title || "",
+    url: tab.url || "",
+    description: "",
+    text: "",
+    favicon: safeFaviconUrl(tab.favIconUrl),
+  };
   try {
     const results = await browser.scripting.executeScript({
       target: { tabId: tab.id },

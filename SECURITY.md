@@ -17,6 +17,8 @@
   whole response first, then turns a small Markdown subset into elements.
   Links are limited to `http(s)` and open in a new tab. Raw HTML and scripts
   from a response are never rendered or run.
+- **Icons are never fetched remotely.** Neo only displays a page icon when
+  Firefox provides it as a `data:` URL; otherwise it uses a local placeholder.
 
 ## Reporting a vulnerability
 
